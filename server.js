@@ -14,7 +14,6 @@
  */
 const dns = require("dns").promises;
 const net = require("net");
-const verificationsService = require("./src/services/verificationsService");
 const { z } = require("zod");
 
 const { port } = require("./src/config/env");
@@ -31,6 +30,7 @@ const AppError = require("./src/utils/AppError");
 const asyncHandler = require("./src/utils/asyncHandler");
 const validate = require("./src/middleware/validate");
 const { buildDedupeKey } = require("./src/utils/leadKey");
+const verificationsService = require("./src/services/verificationsService");
 
 /* ========================================================================== *
  *  SCRAPER CONFIGURATION
@@ -45,8 +45,10 @@ const SCRAPER = {
     process.env.OVERPASS_URL,
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
   ].filter(Boolean),
   overpassTimeoutMs: 120000,
+  overpassRetryWaitMs: 5000, // busy (429/503) par ek baar itni der ruk kar isi server par dobara
   maxFetch: 3000, // most OSM records requested in one search
   pageTimeoutMs: 8000,
   maxPageBytes: 500 * 1024,
@@ -119,7 +121,7 @@ const COUNTRY_CODES = {
 };
 
 /**
- * Category -> OpenStreetMap tag rules, grouped by the old subcategories.
+ * Category -> subcategory -> OpenStreetMap tag rules.
  * `null` = no public data source exists for it (e.g. online-only businesses), and
  * the API says so honestly instead of returning anything made up.
  * A rule may add a name filter; those are keyword matches on the business name
@@ -299,47 +301,62 @@ function buildOverpassQuery(countryCode, rules, limit) {
 }
 
 async function overpassSearch(query) {
-  let lastProblem = "";
+  const problems = [];
 
   for (const url of SCRAPER.overpassUrls) {
-    try {
-      const response = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          "User-Agent": SCRAPER.userAgent,
-          Accept: "application/json",
-        },
-        body: new URLSearchParams({ data: query }).toString(),
-        signal: AbortSignal.timeout(SCRAPER.overpassTimeoutMs),
-      });
+    const host = new URL(url).host;
 
-      // Busy / rate-limited / overloaded: try the next server
-      if (response.status === 429 || response.status >= 500) {
-        lastProblem = `status ${response.status}`;
-        continue;
-      }
-      if (!response.ok) {
-        lastProblem = `status ${response.status}`;
-        continue;
-      }
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": SCRAPER.userAgent,
+            Accept: "application/json",
+          },
+          body: new URLSearchParams({ data: query }).toString(),
+          signal: AbortSignal.timeout(SCRAPER.overpassTimeoutMs),
+        });
 
-      const data = await response.json();
-      if (
-        data.remark &&
-        /runtime error/i.test(data.remark) &&
-        !(data.elements || []).length
-      ) {
-        lastProblem = data.remark;
-        continue;
+        // Busy / rate-limited: ek baar thori der ruk kar isi server par dobara, phir agla server
+        if ([429, 502, 503, 504].includes(response.status)) {
+          problems.push(`${host}: status ${response.status}`);
+          if (attempt === 1) {
+            await sleep(SCRAPER.overpassRetryWaitMs);
+            continue;
+          }
+          break;
+        }
+        if (!response.ok) {
+          problems.push(`${host}: status ${response.status}`);
+          break;
+        }
+
+        const data = await response.json();
+        if (
+          data.remark &&
+          /runtime error/i.test(data.remark) &&
+          !(data.elements || []).length
+        ) {
+          problems.push(`${host}: ${data.remark}`);
+          break;
+        }
+        return data.elements || [];
+      } catch (err) {
+        const reason =
+          err.name === "TimeoutError"
+            ? "timed out"
+            : err.cause?.code || err.message;
+        problems.push(`${host}: ${reason}`);
+        break;
       }
-      return data.elements || [];
-    } catch (err) {
-      lastProblem = err.name === "TimeoutError" ? "timed out" : err.message;
     }
   }
 
-  console.error(`[scraper] Overpass failed on all servers (${lastProblem})`);
+  console.error(
+    `[scraper] Overpass failed on all servers:\n  ${problems.join("\n  ")}`,
+  );
   throw new AppError(
     "The OpenStreetMap data service is busy or unreachable right now. Please try again in a few minutes.",
     503,
@@ -782,21 +799,11 @@ async function todayKey() {
 const leadScore = (lead) =>
   (lead.email ? 4 : 0) + (lead.website ? 2 : 0) + (lead.phone ? 1 : 0);
 
-const rulesForCategory = (category) => {
-  const rules = Object.values(CATALOG[category] || {}).flatMap(
-    (subcategoryRules) => subcategoryRules || [],
-  );
-  const unique = new Map();
-  for (const rule of rules) {
-    unique.set(`${rule.key}:${rule.value}:${rule.nameRegex || ""}`, rule);
-  }
-  return [...unique.values()];
-};
-
 async function runLeadGeneration({
   country,
   businessStage,
   category,
+  subcategory,
 }) {
   const startedAt = Date.now();
 
@@ -808,10 +815,10 @@ async function runLeadGeneration({
     );
   }
 
-  const rules = rulesForCategory(category);
-  if (rules.length === 0) {
+  const rules = CATALOG[category][subcategory];
+  if (!rules) {
     throw new AppError(
-      `No businesses in "${category}" are listed by the available public data source.`,
+      `"${subcategory}" cannot be searched with the public data sources (these businesses are not listed there). Try another subcategory.`,
       400,
     );
   }
@@ -829,8 +836,15 @@ async function runLeadGeneration({
     throw new AppError("Daily lead limit reached. Try again tomorrow.", 429);
   }
 
+  // Ask for more records each time, so repeat searches get past ones already saved
+  const alreadySaved = await Lead.countDocuments({ country, subcategory });
+  const fetchLimit = Math.min(
+    SCRAPER.maxFetch,
+    alreadySaved + remaining * 5 + 50,
+  );
+
   const elements = await overpassSearch(
-    buildOverpassQuery(COUNTRY_CODES[country], rules, SCRAPER.maxFetch),
+    buildOverpassQuery(COUNTRY_CODES[country], rules, fetchLimit),
   );
   const candidates = elements.map(elementToLead).filter(Boolean);
 
@@ -865,6 +879,7 @@ async function runLeadGeneration({
         await Lead.create({
           ...lead,
           category,
+          subcategory,
           businessStage,
           country,
           source: SOURCE_NAME,
@@ -883,13 +898,13 @@ async function runLeadGeneration({
   );
 
   console.log(
-    `[scraper] ${country} / ${category}: osm=${elements.length} usable=${candidates.length} ` +
+    `[scraper] ${country} / ${subcategory}: osm=${elements.length} usable=${candidates.length} ` +
       `new=${fresh.length} emailsFromWebsites=${emailsFound} saved=${saved.length} ` +
       `(${Math.round((Date.now() - startedAt) / 1000)}s)`,
   );
 
-    // Settings mein "Auto-verify" on ho to nayi emails background mein verify hon
-  if (settings.verification.autoVerify) {
+  // Settings mein "Auto-verify" on ho to nayi emails background mein verify hon
+  if (settings.verification && settings.verification.autoVerify) {
     const ids = saved.filter((doc) => doc.email).map((doc) => String(doc._id));
     if (ids.length > 0) {
       verificationsService
@@ -897,6 +912,7 @@ async function runLeadGeneration({
         .catch((err) => console.error("[auto-verify] failed:", err.message));
     }
   }
+
   return {
     leads: saved.map((doc) => doc.toJSON()),
     dailyUsage: { count: updated.count, limit: updated.limit },
@@ -917,7 +933,17 @@ const generateSchema = z
       .string()
       .trim()
       .refine((c) => Object.hasOwn(CATALOG, c), "Unknown category."),
-  });
+    subcategory: z.string().trim(),
+  })
+  .refine(
+    (data) =>
+      Object.hasOwn(CATALOG, data.category) &&
+      Object.hasOwn(CATALOG[data.category], data.subcategory),
+    {
+      message: "Subcategory does not belong to the selected category.",
+      path: ["subcategory"],
+    },
+  );
 
 // One search at a time keeps us polite to the data sources and the daily count exact
 let generationRunning = false;
@@ -985,5 +1011,4 @@ module.exports = {
   todayKey,
   CATALOG,
   COUNTRY_CODES,
-  rulesForCategory,
 };
